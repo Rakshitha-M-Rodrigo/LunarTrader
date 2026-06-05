@@ -1,0 +1,13 @@
+.env
+*.pyc
+__pycache__/
+.pytest_cache/
+.ruff_cache/
+logs/
+*.log
+.DS_Store
+dist/
+build/
+*.egg-info/
+.venv/
+venv/

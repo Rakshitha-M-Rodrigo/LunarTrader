@@ -1,0 +1,37 @@
+# ── Core ──────────────────────────────────────────────────────────────────────
+python-dotenv>=1.0.0
+pydantic>=2.0.0
+pydantic-settings>=2.0.0
+
+# ── Data & Analysis ───────────────────────────────────────────────────────────
+pandas>=2.0.0
+numpy>=1.26.0
+pandas-ta>=0.3.14b       # Technical indicators (RSI, MACD, Bollinger, etc.)
+scipy>=1.11.0
+
+# ── Broker Integrations ───────────────────────────────────────────────────────
+alpaca-py>=0.13.0        # Alpaca Markets (equities, paper trading)
+ib_async>=1.0.0          # Interactive Brokers (futures, forex) — maintained ib_insync successor
+ccxt>=4.0.0              # Crypto exchanges (Binance, Coinbase, Kraken, etc.)
+
+# ── Market Data ───────────────────────────────────────────────────────────────
+polygon-api-client>=1.12.0   # Polygon.io (equities + options live/historical)
+yfinance>=0.2.36             # Yahoo Finance (free historical data, fallback)
+
+# ── Scheduling & Async ────────────────────────────────────────────────────────
+apscheduler>=3.10.0      # Job scheduler for recurring strategy runs
+websockets>=12.0         # Live data streaming
+aiohttp>=3.9.0
+
+# ── Notifications ─────────────────────────────────────────────────────────────
+python-telegram-bot>=20.0
+slack-sdk>=3.26.0
+
+# ── Testing ───────────────────────────────────────────────────────────────────
+pytest>=8.0.0
+pytest-asyncio>=0.23.0
+pytest-mock>=3.12.0
+
+# ── Dev Tools ─────────────────────────────────────────────────────────────────
+black>=24.0.0
+ruff>=0.3.0
