@@ -175,6 +175,12 @@ class IBKRFeed:
 
     @staticmethod
     def _resolve_contract(symbol: str):
+        # CONTRACT ROLL: before returning the contract, check whether the front-month
+        # is within the roll window using bot.utils.contract_roll.should_roll().
+        # If True, advance to next_contract_month() before constructing the Future.
+        # This applies to both _warm_up_history() and _start_rt_subscriptions()
+        # so historical and real-time data always come from the active front-month.
+        # See bot/utils/contract_roll.py for the full utility.
         if symbol == "MNG":
             return Future(symbol="MNG", exchange="NYMEX", currency="USD")
         raise ValueError(f"No contract mapping for: {symbol}")

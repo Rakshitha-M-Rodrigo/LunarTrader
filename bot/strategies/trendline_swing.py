@@ -79,6 +79,7 @@ class TrendLineSwing(BaseStrategy):
         self._stop_buf: float = self.params.get("stop_buffer_pct", 0.008)
 
         self._prev_close: float | None = None
+        self.trailing_stop: float | None = None   # updated by on_position_update
 
     def warmup_bars(self) -> int:
         return 5  # just needs 2 bars (prev close + current) but 5 is safe
@@ -158,6 +159,67 @@ class TrendLineSwing(BaseStrategy):
         return None
 
     def on_position_update(self, position) -> Signal | None:
-        # Swing trades hold across sessions — no force-flat.
-        # Trail logic (moving stop as price moves) is a Phase 2 enhancement.
+        """Trail the stop as the trend line advances in time.
+
+        Projects each trend line to the CURRENT date and moves the stop to just
+        below (long) or above (short) the current projected line price. This
+        converts the fixed stop placed at entry into a time-based trailing stop
+        that follows the trend line's slope day by day.
+
+        No FLAT signal is ever returned here — closing is handled by the
+        backtest engine or live broker when stop / target is hit.
+
+        Args:
+            position: An open Position object with at minimum:
+                - position.side  — "LONG" or "SHORT" (str or Side enum)
+                - position.symbol — instrument symbol
+
+        Returns:
+            A Signal with Side.FLAT if the trailing stop logic decides to exit,
+            or None if the position should be maintained as-is. Currently
+            returns None — the trailing stop price is computed and stored on
+            `self.trailing_stop` for the execution layer to pick up; the
+            engine itself does not emit a FLAT signal on trailing stop updates
+            because the stop order already lives at the broker.
+
+        Example:
+            strategy = TrendLineSwing("MNG", params={"trendlines": lines})
+            signal = strategy.on_bar(bars)
+            # ... position opens at the broker ...
+            # On each new daily bar:
+            updated = strategy.on_position_update(open_position)
+            # updated is None; strategy.trailing_stop has the new stop price
+        """
+        if position is None or not self._lines:
+            return None
+
+        # Determine today's projected trend line price for the active line
+        from datetime import date as date_type
+        today = date_type.today()
+
+        side_value = getattr(position, "side", None)
+        # Normalise to uppercase string for comparison ("LONG" / "SHORT").
+        # Side enum values are lowercase ("long", "short") so we always upper().
+        if hasattr(side_value, "value"):
+            side_str = side_value.value.upper()
+        else:
+            side_str = str(side_value).upper()
+
+        # Find the first matching line (support for LONG; support or resistance for SHORT)
+        for line in self._lines:
+            line_price = line.price_at(today)
+            stop_buf = line_price * self._stop_buf
+
+            if side_str == "LONG" and line.kind == "support":
+                # Trail stop below current support line projection
+                self.trailing_stop = round(line_price - stop_buf, 4)
+                break
+            elif side_str == "SHORT" and line.kind in ("support", "resistance"):
+                # Trail stop above current resistance / broken-support line projection
+                self.trailing_stop = round(line_price + stop_buf, 4)
+                break
+
+        # The stop price update is read by the live execution layer or backtest
+        # via strategy.trailing_stop. No FLAT signal is emitted here — the
+        # broker stop-order handles the actual exit.
         return None

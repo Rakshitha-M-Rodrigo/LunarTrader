@@ -43,6 +43,7 @@ import pandas as pd
 
 from bot.strategies.base import BaseStrategy, Signal, Side
 from bot.utils.time_utils import to_nymex
+from bot.utils.eia_calendar import is_eia_blackout
 from bot.utils.vwap import (
     intraday_vwap_with_bands,
     anchored_vwap_with_bands,
@@ -135,6 +136,10 @@ class VWAPBounce(BaseStrategy):
         if bar_time >= self._close_by:
             return None
         if self._traded_today:
+            return None
+
+        # EIA Natural Gas Storage blackout window — Thursdays 10:15–10:45 AM ET
+        if is_eia_blackout(latest.name.to_pydatetime()):
             return None
 
         # Compute VWAP only for today's bars

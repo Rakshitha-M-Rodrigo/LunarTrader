@@ -146,6 +146,12 @@ class IBKRBroker:
     # ── internals ─────────────────────────────────────────────────────────────
 
     async def _qualify_contract(self, symbol: str):
+        # CONTRACT ROLL: before qualifying, check whether the front-month contract
+        # is within the roll window (default: 5 days before expiry).
+        # Use bot.utils.contract_roll.should_roll(contract_month) and advance to
+        # next_contract_month() if True.  The contract_month must be tracked in
+        # config or derived from IBKR's returned contract details.
+        # See bot/utils/contract_roll.py for the full utility.
         if symbol == "MNG":
             c = Future(symbol="MNG", exchange="NYMEX", currency="USD")
         else:

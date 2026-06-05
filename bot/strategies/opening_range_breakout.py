@@ -17,6 +17,7 @@ import pandas as pd
 
 from bot.strategies.base import BaseStrategy, Signal, Side
 from bot.utils.time_utils import to_nymex
+from bot.utils.eia_calendar import is_eia_blackout
 
 
 class OpeningRangeBreakout(BaseStrategy):
@@ -101,6 +102,10 @@ class OpeningRangeBreakout(BaseStrategy):
         or_end_minutes = self._session_open.hour * 60 + self._session_open.minute + self._or_minutes
         or_end_time = dtime(or_end_minutes // 60, or_end_minutes % 60)
         if bar_time < or_end_time:
+            return None
+
+        # EIA Natural Gas Storage blackout window — Thursdays 10:15–10:45 AM ET
+        if is_eia_blackout(latest.name.to_pydatetime()):
             return None
 
         self._last_bars = bars  # expose to _check_breakout for VWAP filter
