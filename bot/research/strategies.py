@@ -130,7 +130,9 @@ def _bias_ok(prep: Prepared, mode: str, strict: bool = True) -> tuple[np.ndarray
 
 def trendline_signals(prep: Prepared, family: str, bias_mode: str = "D",
                       touch_atr: float = 0.3, buf_atr: float = 0.5,
-                      max_ext_atr: float = 1.0) -> tuple[np.ndarray, np.ndarray]:
+                      max_ext_atr: float = 1.0,
+                      skip_sessions: tuple[tuple[int, int], ...] = (),
+                      session_vol_gate: float | None = None) -> tuple[np.ndarray, np.ndarray]:
     """Build per-bar side/stop arrays for a trendline family.
 
     Args:
@@ -140,6 +142,13 @@ def trendline_signals(prep: Prepared, family: str, bias_mode: str = "D",
         touch_atr: Bounce touch tolerance in ATR.
         buf_atr: Stop buffer beyond the line / swing in ATR.
         max_ext_atr: Breaks further than this from the line are skipped (chasing).
+        skip_sessions: (start_hour, end_hour) ET windows; signal bars that START
+            inside one are dropped. (22, 2) = the Asian overnight 4H bar, whose
+            thin-volume breakouts lost money for gold in 2022-24 and 2025-26.
+        session_vol_gate: Adaptive override for skip_sessions. A signal bar in a
+            skipped session is KEPT when its volume is >= gate x the median volume
+            of the same 4H bucket over the previous 60 sessions (real participation,
+            e.g. an overnight news move). None = always skip. 2.0 chosen on 2022-24.
 
     Example:
         side, stop = trendline_signals(prep, "break_cont", "D+4H")
@@ -177,7 +186,40 @@ def trendline_signals(prep: Prepared, family: str, bias_mode: str = "D",
         else:
             raise ValueError(family)
     side[np.isnan(a)] = 0
+    if skip_sessions:
+        drop = in_sessions(prep.df["et"], skip_sessions)
+        if session_vol_gate is not None and "volume" in prep.df:
+            drop &= ~(bucket_rel_volume(prep.df) >= session_vol_gate)
+        side[drop] = 0
     return side, stop
+
+
+def bucket_rel_volume(df: pd.DataFrame, n: int = 60, min_periods: int = 20) -> np.ndarray:
+    """Bar volume / median volume of the same 4H session bucket over the previous n sessions.
+
+    Buckets are counted from the 18:00 ET open (0 = 18-22, 1 = 22-02, ...). Uses only
+    past bars (shifted), NaN until `min_periods` prior bars of that bucket exist.
+
+    Example:
+        rv = bucket_rel_volume(prep.df)   # 2.0 = twice the usual volume for that session
+    """
+    b = df["et"].dt.hour.map(lambda h: (h - 18) % 24 // 4)
+    v = df["volume"].astype(float)
+    med = v.groupby(b).transform(lambda x: x.rolling(n, min_periods=min_periods).median().shift(1))
+    return (v / med).to_numpy()
+
+
+def in_sessions(et: pd.Series, sessions: tuple[tuple[int, int], ...]) -> np.ndarray:
+    """True where the ET start hour falls in any [start, end) window (wraps midnight).
+
+    Example:
+        in_sessions(df["et"], ((22, 2),))   # 22:00-01:59 ET
+    """
+    hr = et.dt.hour.to_numpy()
+    m = np.zeros(len(hr), bool)
+    for a, b in sessions:
+        m |= ((hr >= a) & (hr < b)) if a < b else ((hr >= a) | (hr < b))
+    return m
 
 
 def donchian_signals(prep: Prepared, n_entry: int = 20, stop_atr: float = 2.0

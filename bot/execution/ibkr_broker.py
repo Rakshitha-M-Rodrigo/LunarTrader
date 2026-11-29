@@ -27,11 +27,12 @@ from ib_async.util import UNSET_DOUBLE
 from bot.execution.contracts import (
     EXCHANGES, ContractInfo, continuous, list_contract_infos, needs_roll, resolve_tradeable,
 )
-from bot.risk.engine import Order
+from bot.risk.engine import CONTRACTS, Order
 from bot.strategies.base import Side
 
 log = logging.getLogger(__name__)
 
+MAX_SPREAD_TICKS = 6     # wider bid/ask = quote too thin to price a basis from
 CONTRACT_TTL = 6 * 3600  # seconds before re-resolving the tradeable month
 # IBKR informational codes that may appear on a successful modification
 INFO_CODES = {399, 2109, 10349}
@@ -431,11 +432,52 @@ class IBKRBroker:
         if cf.conId == trade_c.conId:
             return 0.0
         tks = await self._ib.reqTickersAsync(trade_c, Future(conId=cf.conId, exchange=EXCHANGES[symbol]))
-        pxs = [tk.marketPrice() for tk in tks]
+        pxs = [self._fair_price(tk, s) for tk, s in zip(tks, (symbol, symbol))]
         if len(pxs) != 2 or any(p is None or p != p or p <= 0 for p in pxs):
             log.warning("basis(%s): months differ and a quote is missing", symbol)
             return None
         return float(pxs[0] - pxs[1])
+
+    async def cross_basis(self, symbol: str, signal_symbol: str, held: bool = False) -> float | None:
+        """Price of `symbol`'s month (held or tradeable) minus `signal_symbol`'s continuous price.
+
+        Used when signals come from another contract's chart (1OZ traded from MGC
+        bars): add the result to chart levels to get tradeable-contract levels.
+        None when either quote is missing.
+
+        Example:
+            b = await broker.cross_basis("1OZ", "MGC")   # e.g. +4.3
+        """
+        trade_c = await self._qualify_contract(symbol)
+        if held:
+            hc = next((p.contract for p in self._ib.positions()
+                       if p.contract.symbol == symbol and p.position), None)
+            if hc is not None:
+                trade_c = Future(conId=hc.conId, exchange=EXCHANGES[symbol])
+                await self._ib.qualifyContractsAsync(trade_c)
+        cf = continuous(signal_symbol)
+        await self._ib.qualifyContractsAsync(cf)
+        tks = await self._ib.reqTickersAsync(trade_c, Future(conId=cf.conId, exchange=EXCHANGES[signal_symbol]))
+        pxs = [self._fair_price(tk, s) for tk, s in zip(tks, (symbol, signal_symbol))]
+        if len(pxs) != 2 or any(p is None or p != p or p <= 0 for p in pxs):
+            log.warning("cross_basis(%s<-%s): quote missing", symbol, signal_symbol)
+            return None
+        return float(pxs[0] - pxs[1])
+
+    @staticmethod
+    def _fair_price(tk, symbol: str) -> float | None:
+        """Bid/ask midpoint; None if either side is missing or the spread is too wide.
+
+        Thin contracts (1OZ, MNG) often have a stale last trade inside a wide
+        spread; marketPrice() would return it, so a basis is never built from it.
+        """
+        bid, ask = tk.bid, tk.ask
+        if not (bid and ask and bid == bid and ask == ask and 0 < bid <= ask):
+            return None
+        tick = CONTRACTS[symbol].tick_size if symbol in CONTRACTS else 0.0
+        if tick and (ask - bid) > MAX_SPREAD_TICKS * tick + 1e-12:
+            return None
+        return float((bid + ask) / 2)
 
     async def history_1h(self, symbol: str, duration: str = "1 Y") -> pd.DataFrame:
         """1-hour bars incl. overnight (useRTH=False), UTC index of bar starts.

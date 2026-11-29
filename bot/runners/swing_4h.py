@@ -131,10 +131,14 @@ class Swing4HController:
         state_path: JSON file for crash-safe state.
         history: IBKR duration for the 1h request. >= 250 days needed for exact
                  parity with the backtest (EMA50 warm-up); "1 Y" default.
+        signal_symbol: Contract whose chart generates signals (default: the traded
+                 symbol). A thin contract can be traded from a liquid twin's chart,
+                 e.g. 1OZ from MGC; levels are converted with broker.cross_basis.
     """
 
     def __init__(self, strategy: TrendlineBreak4H, risk: RiskEngine, broker, dispatcher,
-                 tracker: PortfolioTracker, state_path: Path, history: str = "1 Y") -> None:
+                 tracker: PortfolioTracker, state_path: Path, history: str = "1 Y",
+                 signal_symbol: str | None = None) -> None:
         self.s = strategy
         self.risk = risk
         self.broker = broker
@@ -144,6 +148,7 @@ class Swing4HController:
         self.history = history
         self.state = load_state(state_path)
         self.symbol = strategy.symbol
+        self.signal_symbol = signal_symbol or strategy.symbol
         self._warned_short = False
         if self.state.is_open and not self.state.pending:
             self._seed_tracker(self.state.entry, self.state.contracts)
@@ -156,7 +161,7 @@ class Swing4HController:
             return "disconnected"
         if not market_open(now):
             return "market-closed"
-        bars_1h = await self.broker.history_1h(self.symbol, self.history)
+        bars_1h = await self.broker.history_1h(self.signal_symbol, self.history)
         bars = session_4h_bars(bars_1h, now)
         if bars.empty:
             return "no-bars"
@@ -371,6 +376,8 @@ class Swing4HController:
                      strategy=self.s.name)
         if st.sign * (new_px - sig.stop_loss) <= 0:
             return await self._roll_abort("shifted stop already crossed")
+        if st.sign * (sig.take_profit - new_px) <= 0:
+            return await self._roll_abort("shifted target already reached")
         order = self.risk.approve(sig, await self.broker.account_equity(),
                                   await self._positions(), await self.broker.available_margin())
         if order is None:
@@ -454,6 +461,8 @@ class Swing4HController:
         self.s.reset()
 
     async def _basis(self, held: bool) -> float | None:
+        if self.signal_symbol != self.symbol:
+            return await self.broker.cross_basis(self.symbol, self.signal_symbol, held=held)
         if not hasattr(self.broker, "basis"):
             return 0.0
         return await self.broker.basis(self.symbol, held=held)

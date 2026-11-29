@@ -6,11 +6,11 @@ Research-validated config (docs/research/2026-11-29_trendline_orb_research.md):
     entry         first 4H close through the pullback line (falling resistance in an
                   uptrend -> long; rising support in a downtrend -> short), at most
                   1 ATR beyond the line; market order at the next bar open
-    stop          last swing low - 0.5 ATR (long) / last swing high + 0.5 ATR (short),
+    stop          last swing low - 0.75 ATR (long) / last swing high + 0.75 ATR (short),
                   never closer than 1.5 ATR from the close
     exit          3 x ATR chandelier trail from the best close since entry, updated on
-                  each completed 4H bar; 10R bracket target (never reached in research,
-                  present only because bracket orders are mandatory)
+                  each completed 4H bar; 4R bracket take-profit (captures spikes
+                  that would retrace through the trail; chosen on 2022-24 gold)
 
 Signal logic is shared with bot.research.strategies.trendline_signals so live
 and backtest cannot drift apart.
@@ -35,13 +35,22 @@ from bot.strategies.base import BaseStrategy, Side, Signal
 
 DEFAULTS = {
     "left": 5,
-    "buf_atr": 0.5,
+    # Stop buffer beyond the swing / line. 0.75 chosen on 2022-24 gold (plateau 0.5-1.0).
+    "buf_atr": 0.75,
     "max_ext_atr": 1.0,
     "trail_atr": 3.0,
-    "target_r": 10.0,
+    # Take-profit at 4R (bracket limit). Chosen on 2022-24 gold: avg PF 2.66 -> 3.14;
+    # 2025-26 2.27 -> 2.31. Every 3R-6R choice beat the old 10R in both periods.
+    "target_r": 4.0,
     "bias": "D",
     "tick_size": 0.1,
     "atr_len": 14,
+    # Asian overnight bar (22:00-02:00 ET): thin-volume breakouts there lost money
+    # for gold. Its signals are taken only with >= 2x that session's usual volume
+    # (adaptive, no fixed clock block). Chosen on 2022-24 gold (MGC PF 1.80 -> 2.51),
+    # confirmed 2025-26 (2.13 -> 2.48). skip_sessions=() disables; gate None = hard skip.
+    "skip_sessions": ((22, 2),),
+    "session_vol_gate": 2.0,
 }
 
 
@@ -104,7 +113,9 @@ class TrendlineBreak4H(BaseStrategy):
         tl = trendlines(h, l, c, p["left"], p["left"])
         prep = Prepared(df, arrs, tl, "4H", None, None)
         side, stop = trendline_signals(prep, "break_cont", p["bias"],
-                                       buf_atr=p["buf_atr"], max_ext_atr=p["max_ext_atr"])
+                                       buf_atr=p["buf_atr"], max_ext_atr=p["max_ext_atr"],
+                                       skip_sessions=tuple(p["skip_sessions"]),
+                                       session_vol_gate=p["session_vol_gate"])
         return side, stop, prep
 
     def on_bar(self, bars: pd.DataFrame) -> Signal | None:

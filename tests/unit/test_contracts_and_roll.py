@@ -13,7 +13,8 @@ from bot.execution.contracts import ContractInfo, is_tradeable, needs_roll, pick
 from bot.execution.ibkr_broker import IBKRBroker
 from bot.data.session_bars import session_4h_bars
 from bot.risk.engine import RiskEngine
-from bot.runners.swing_4h import SwingState, load_state, market_open, save_state
+from bot.portfolio.tracker import PortfolioTracker
+from bot.runners.swing_4h import Swing4HController, SwingState, load_state, market_open, save_state
 from tests.unit.test_trendline_break_4h import (
     H, FakeBroker, _run, FakeNotify, StubStrategy, _bars_1h, _ctl,
 )
@@ -439,3 +440,62 @@ def test_unbalanced_executions_are_not_booked(tmp_path, monkeypatch):
     ctl = _ctl(tmp_path, br, StubStrategy())
     assert _run(ctl.tick(b.index[-1] + 8 * H)).startswith("pending-expired")
     assert ctl.risk._state.get("realized_pnl", 0.0) == 0.0
+
+
+class TestCrossContractSignals:
+    """1OZ traded from MGC's chart: history from the signal symbol, levels via cross_basis."""
+
+    def _broker(self, b, basis):
+        br = FakeBroker(b)
+        br.asked = []
+        orig = br.history_1h
+
+        async def hist(symbol, duration):
+            br.asked.append(symbol)
+            return await orig(symbol, duration)
+        br.history_1h = hist
+        br.cross_basis = lambda s, sig, held=False: _coro(basis)
+        return br
+
+    def test_entry_uses_signal_chart_and_cross_basis(self, env):
+        tmp, b, now = env
+        br = self._broker(b, 4.0)
+        strat = StubStrategy(_sig())
+        strat.symbol = "1OZ"
+        ctl = Swing4HController(strat, RiskEngine(), br, FakeNotify(), PortfolioTracker(),
+                                tmp / "swing.json", signal_symbol="MGC")
+        assert _run(ctl.tick(now)) == "entered-long"
+        assert br.asked == ["MGC"]
+        order = br.placed[0][0]
+        assert order.signal.entry_price == 3004.0 and order.stop_loss == 2994.0   # +4 basis
+
+    def test_missing_cross_quote_blocks_entry(self, env):
+        tmp, b, now = env
+        br = self._broker(b, None)
+        strat = StubStrategy(_sig())
+        strat.symbol = "1OZ"
+        ctl = Swing4HController(strat, RiskEngine(), br, FakeNotify(), PortfolioTracker(),
+                                tmp / "swing.json", signal_symbol="MGC")
+        assert _run(ctl.tick(now)) == "skip-no-basis" and br.placed == []
+
+
+class TestFairPrice:
+    """Basis quotes use the bid/ask mid and reject thin, wide markets."""
+
+    def test_mid_and_wide_spread(self):
+        tk = lambda b, a: SimpleNamespace(bid=b, ask=a)
+        assert IBKRBroker._fair_price(tk(4000.0, 4000.5), "1OZ") == 4000.25
+        assert IBKRBroker._fair_price(tk(4000.0, 4002.0), "1OZ") is None   # 8 ticks wide
+        assert IBKRBroker._fair_price(tk(float("nan"), 4000.0), "1OZ") is None
+        assert IBKRBroker._fair_price(tk(0.0, 4000.0), "MGC") is None
+
+
+def test_roll_aborts_when_shifted_target_already_reached(env):
+    tmp, b, now = env
+    save_state(tmp / "swing.json", SwingState("long", 1, 2950.0, 2990.0, 3001.0, 3005.0))
+    br = RollBroker(b)          # old month exits at 3000, next month quotes 3020: shift +20
+    st = load_state(tmp / "swing.json")
+    st.target = 2995.0          # shifted target 3015 is already below the 3020 quote
+    save_state(tmp / "swing.json", st)
+    status = _run(_ctl(tmp, br, StubStrategy()).tick(now))
+    assert "roll-flat (shifted target already reached)" in status and br.placed == []

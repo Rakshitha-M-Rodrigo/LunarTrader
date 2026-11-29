@@ -46,6 +46,7 @@ class SimBroker:
         self.last_fill = None
         self.cursor = 0          # index of next 1h bar to process
         self.trades = []
+        self.sig_b = None        # optional signal-chart bars (cross-contract mode)
 
     def advance(self, now):
         """Process 1h bars with start + 1h <= now."""
@@ -74,8 +75,15 @@ class SimBroker:
         self.now = now
 
     async def history_1h(self, symbol, duration):
-        return self.b[(self.b.index + pd.Timedelta(hours=1) <= self.now)
-                      & (self.b.index >= self.now - pd.Timedelta(days=365))]
+        b = self.sig_b if self.sig_b is not None else self.b
+        return b[(b.index + pd.Timedelta(hours=1) <= self.now)
+                 & (b.index >= self.now - pd.Timedelta(days=365))]
+
+    async def cross_basis(self, symbol, signal_symbol, held=False):
+        """Traded close minus signal-chart close at the last completed common hour."""
+        done = lambda b: b[b.index + pd.Timedelta(hours=1) <= self.now]["close"]
+        j = done(self.b).index.intersection(done(self.sig_b).index)
+        return float(self.b.loc[j[-1], "close"] - self.sig_b.loc[j[-1], "close"]) if len(j) else None
 
     async def position_qty(self, symbol):
         return self.pos
@@ -111,20 +119,25 @@ class Quiet:
     async def on_error(self, msg): print("ALERT:", msg)
 
 
-async def replay(sym, start, data):
+def hourly(data, sym):
+    s = load_5m(data, sym).set_index("start")
+    return s.groupby(s.index.floor("1h")).agg(open=("open", "first"), high=("high", "max"),
+                                              low=("low", "min"), close=("close", "last"),
+                                              volume=("volume", "sum"))
+
+
+async def replay(sym, start, data, signal_symbol=None):
     spec = SPECS[sym]
-    df5 = load_5m(data, sym)
-    s = df5.set_index("start")
-    key = s.index.floor("1h")
-    b1h = s.groupby(key).agg(open=("open", "first"), high=("high", "max"),
-                             low=("low", "min"), close=("close", "last"), volume=("volume", "sum"))
+    b1h = hourly(data, sym)
     tmp = Path(tempfile.mkdtemp())
     risk_mod._STATE_FILE = tmp / "risk.json"
     broker = SimBroker(b1h, spec.tick)
+    if signal_symbol:
+        broker.sig_b = hourly(data, signal_symbol)
     strat = TrendlineBreak4H(sym, {"tick_size": spec.tick})
     ctl = Swing4HController(strat, RiskEngine(max_contracts_per_symbol=1), broker, Quiet(),
-                            PortfolioTracker(), tmp / "state.json")
-    fr = load_frames(data, sym, ("4H", "D"))
+                            PortfolioTracker(), tmp / "state.json", signal_symbol=signal_symbol)
+    fr = load_frames(data, signal_symbol or sym, ("4H", "D"))
     ends = fr["4H"]["end"]
     ends = ends[ends >= pd.Timestamp(start, tz="UTC")]
     for e in ends:
@@ -142,17 +155,21 @@ def main():
     ap.add_argument("--symbol", default="MGC")
     ap.add_argument("--start", default="2025-01-01")
     ap.add_argument("--data", default="~/Downloads/databento")
+    ap.add_argument("--signal-symbol", default=None, help="chart to trade from (e.g. MGC for 1OZ)")
     a = ap.parse_args()
     spec = SPECS[a.symbol]
-    trades, fr = asyncio.run(replay(a.symbol, a.start, a.data))
+    trades, fr = asyncio.run(replay(a.symbol, a.start, a.data, a.signal_symbol))
     fees = 2 * spec.fee_side
     live_usd = [(t[1] * (t[3] - t[2])) * spec.point_value - fees for t in trades]
     print(f"LIVE PATH  trades={len(trades)} net=${sum(live_usd):,.0f} "
           f"win={np.mean([x > 0 for x in live_usd]):.2f}")
 
     prep = prepare(fr, "4H", spec, 5)
-    side, stop = trendline_signals(prep, "break_cont", "D")
-    rt = run_signals(prep.arrs, side, stop, spec, ExitCfg(target_r=10.0, trail_atr=3.0))
+    P = TrendlineBreak4H(a.symbol).params      # backtest uses the live defaults
+    side, stop = trendline_signals(prep, "break_cont", "D", buf_atr=P["buf_atr"],
+                                   skip_sessions=tuple(P["skip_sessions"]),
+                                   session_vol_gate=P["session_vol_gate"])
+    rt = run_signals(prep.arrs, side, stop, spec, ExitCfg(target_r=P["target_r"], trail_atr=P["trail_atr"]))
     m = summarize(rt, prep.df, spec, split_mask(prep.df, a.start))
     print(f"BACKTEST   trades={m['trades']} net=${m['net_usd']:,.0f} win={m['win']:.2f}")
     r_entries = [prep.df["start"].iloc[t.entry_idx] for t in rt if split_mask(prep.df, a.start)[t.entry_idx]]

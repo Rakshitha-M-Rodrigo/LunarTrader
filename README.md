@@ -271,7 +271,10 @@ python swing_main.py            # run continuously
 - If IBKR shows an MGC position the runner did not open, it alerts and leaves it alone.
 - `--symbol 1OZ` (1-ounce gold, 1/10 of MGC) suits smaller accounts. At 1% risk, MGC needs roughly $40k equity for its median stop.
 - Contract rolls are automatic. Metals hold only G/J/M/Q/V/Z and roll 7 days before the delivery month (ahead of first notice). MNG rolls 5 days before last trade. On a roll the runner flattens the old month, then re-enters the next month through `RiskEngine.approve()` with stop and target shifted by the spread between the months.
-- MNG is refused by `swing_main.py` until it has a backtest. With IB Gateway up, run `python scripts/backtest_ibkr_swing.py --symbol MNG`.
+- MNG is refused by `swing_main.py`: its 4H backtest failed (2022–24 profit factor 0.58 on the NG chart, 0.34 on its own). See `scripts/research_universe.py`.
+- 1OZ trades from MGC's chart (`SIGNAL_SOURCE` in `swing_main.py`); levels are converted with `IBKRBroker.cross_basis`.
+- Exits: chandelier trail 3 ATR, 4R take-profit, 0.75-ATR stop buffer. Asian-bar (22:00–02:00 ET) signals need ≥ 2× that session's usual volume.
+- Universe study and small-account simulation: `python scripts/research_universe.py --equity 2150 --risk-pct 0.02`. 1h data: `scripts/databento_pull_1h.py` (hard `--cap` in USD; raw files cached so nothing is bought twice).
 - Research and parity evidence: `scripts/research_run.py`, `scripts/research_robust.py`, `scripts/replay_swing_4h.py`.
 
 ---

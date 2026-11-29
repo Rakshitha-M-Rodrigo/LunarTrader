@@ -36,11 +36,16 @@ from main import _build_dispatcher
 ET = ZoneInfo("America/New_York")
 
 # Symbols with a recorded backtest + live-path replay (domain rule: no live
-# strategy without a backtest). MNG has no 4H history on disk yet: run
-# `python scripts/backtest_ibkr_swing.py --symbol MNG` once IB Gateway is up.
+# strategy without a backtest). MNG was backtested 2026-11-29 on Databento 1h
+# (NG and MNG charts, scripts/research_universe.py) and FAILED: 2022-24 PF 0.58
+# (NG chart) / 0.34 (MNG chart). It stays refused for this strategy.
 VALIDATED_SYMBOLS = {"MGC", "1OZ"}
+# Thin contracts traded from a liquid twin's chart (same underlying).
+# 1OZ from MGC: 2025-26 PF 1.38 -> 1.80, random-direction p 0.23 -> 0.07.
+SIGNAL_SOURCE = {"1OZ": "MGC"}
 # Median initial risk per contract in the 2025-26 OOS backtest (USD).
-MEDIAN_RISK_USD = {"MGC": 402.0, "1OZ": 101.0}
+# 2025-26 medians with the 0.75-ATR stop buffer (gold ATR is large at ~$4,000/oz).
+MEDIAN_RISK_USD = {"MGC": 1021.0, "1OZ": 102.0}
 # The 14:00-17:00 bar is acted on at the 18:00 reopen (17:00-18:00 is the Globex halt).
 BOUNDARY_HOURS = (22, 2, 6, 10, 14, 18)
 DELAY = timedelta(minutes=2)   # let IBKR finalise the last 1h bar
@@ -81,7 +86,10 @@ async def run(symbol: str, once: bool) -> None:
                     "Consider 1OZ (1/10 of MGC).", budget, symbol, med)
     await dispatcher.on_session_start(f"{config.environment} — swing {symbol}")
     ctl = Swing4HController(strategy, risk, broker, dispatcher, PortfolioTracker(),
-                            Path(f"logs/swing_4h_{symbol}.json"))
+                            Path(f"logs/swing_4h_{symbol}.json"),
+                            signal_symbol=SIGNAL_SOURCE.get(symbol))
+    if symbol in SIGNAL_SOURCE:
+        log.info("%s signals come from %s bars", symbol, SIGNAL_SOURCE[symbol])
     try:
         while True:
             try:

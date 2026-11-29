@@ -84,7 +84,8 @@ class TestParityWithResearch:
         b = _bars_1h(110)
         fr = _research_frames(b)
         prep = prepare(fr, "4H", SPECS["MGC"], 5)
-        r_side, r_stop = trendline_signals(prep, "break_cont", "D")
+        r_side, r_stop = trendline_signals(prep, "break_cont", "D", buf_atr=0.75,
+                                           skip_sessions=((22, 2),), session_vol_gate=2.0)
         live = session_4h_bars(b, b.index[-1] + pd.Timedelta(hours=8))
         s = TrendlineBreak4H("MGC")
         l_side, l_stop, _ = s.evaluate(live)
@@ -106,7 +107,7 @@ class TestParityWithResearch:
         assert sig is not None and sig.strategy == "TrendlineBreak4H"
         assert (sig.side == Side.LONG) == (side[i] > 0)
         risk = abs(sig.entry_price - sig.stop_loss)
-        assert abs(sig.take_profit - sig.entry_price) == pytest.approx(10 * risk, abs=0.051)
+        assert abs(sig.take_profit - sig.entry_price) == pytest.approx(4 * risk, abs=0.051)
 
     def test_no_signal_before_warmup(self):
         b = _bars_1h(30)
@@ -301,3 +302,53 @@ class TestController:
         ctl = _ctl(tmp, br, StubStrategy())
         _run(ctl.tick(now))
         assert _run(ctl.tick(now)) == "no-new-bar"
+
+
+class TestAsiaSessionFilter:
+    """22:00-02:00 ET signal bars are dropped (shared research/live logic)."""
+
+    def test_in_sessions_wraps_midnight(self):
+        from bot.research.strategies import in_sessions
+        et = pd.Series(pd.to_datetime(["2025-01-15 21:00", "2025-01-15 22:00", "2025-01-15 23:00",
+                                       "2025-01-16 01:00", "2025-01-16 02:00", "2025-01-16 14:00"]))
+        assert in_sessions(et, ((22, 2),)).tolist() == [False, True, True, True, False, False]
+
+    def test_live_strategy_drops_asia_signals_only(self):
+        fr = _research_frames(_bars_1h(110))
+        h4 = session_4h_bars(_bars_1h(110), _bars_1h(110).index[-1] + 2 * H)
+        on = TrendlineBreak4H("MGC")
+        off = TrendlineBreak4H("MGC", {"skip_sessions": ()})
+        s_on, _, _ = on.evaluate(h4)
+        s_off, _, _ = off.evaluate(h4)
+        asia = h4["et"].dt.hour.isin([22, 23, 0, 1]).to_numpy()
+        assert (s_on[asia] == 0).all()
+        assert (s_on[~asia] == s_off[~asia]).all()
+
+
+class TestAdaptiveSessionGate:
+    """Asian-bar signals survive only with >= 2x that session's usual volume."""
+
+    def _df(self, vols, hour=22):
+        et = pd.Series(pd.date_range("2025-01-01 22:00", periods=len(vols), freq="1D"))
+        return pd.DataFrame({"et": et, "volume": vols})
+
+    def test_rel_volume_uses_only_past_same_bucket(self):
+        from bot.research.strategies import bucket_rel_volume
+        rv = bucket_rel_volume(self._df([100.0] * 25 + [300.0]))
+        assert np.isnan(rv[:20]).all()          # warm-up
+        assert rv[-1] == pytest.approx(3.0)     # 300 vs median 100 of prior bars
+
+    def test_gate_keeps_high_volume_asia_signal(self):
+        from bot.research.strategies import Prepared
+        n = 26
+        df = self._df([100.0] * (n - 1) + [250.0])
+        arrs = {k: np.full(n, 100.0) for k in ("open", "high", "low", "close")}
+        arrs["close"] = arrs["close"] + 1; arrs["atr"] = np.full(n, 1.0)
+        tl = {"res": np.full(n, 100.5), "res_brk": np.zeros(n, bool), "sup": np.full(n, 99.0),
+              "sup_brk": np.zeros(n, bool), "last_pl": np.full(n, 99.0), "last_ph": np.full(n, 102.0)}
+        df["d_bias"] = 1; df["h4_struct"] = 0
+        prep = Prepared(df, arrs, tl, "4H", None, None)
+        gated, _ = trendline_signals(prep, "break_cont", "D", skip_sessions=((22, 2),), session_vol_gate=2.0)
+        hard, _ = trendline_signals(prep, "break_cont", "D", skip_sessions=((22, 2),))
+        assert gated[-1] == 1 and (gated[:-1] == 0).all()   # only the 2.5x bar survives
+        assert (hard == 0).all()
