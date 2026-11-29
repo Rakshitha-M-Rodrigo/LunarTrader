@@ -24,6 +24,22 @@ from dataclasses import dataclass
 from datetime import date, datetime, timedelta
 
 EXCHANGES = {"MNG": "NYMEX", "MGC": "COMEX", "1OZ": "COMEX"}
+# US stocks/ETFs: SMART-routed, primary exchange disambiguates the listing.
+STOCKS = {"GLD": "ARCA"}
+
+
+def is_stock(symbol: str) -> bool:
+    return symbol in STOCKS
+
+
+def stock_contract(symbol: str):
+    """IBKR Stock contract (SMART route, USD).
+
+    Example:
+        c = stock_contract("GLD")
+    """
+    from ib_async import Stock
+    return Stock(symbol, "SMART", "USD", primaryExchange=STOCKS[symbol])
 METALS = {"MGC", "1OZ"}
 METAL_ACTIVE_MONTHS = {2, 4, 6, 8, 10, 12}
 METAL_FND_BUFFER_DAYS = 7

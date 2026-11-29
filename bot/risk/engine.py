@@ -10,6 +10,8 @@ The engine:
 Daily P&L state is written to disk so a restart cannot bypass the kill switch.
 """
 
+import contextlib
+import fcntl
 import json
 import logging
 import math
@@ -23,6 +25,18 @@ log = logging.getLogger(__name__)
 
 _STATE_FILE = Path("logs/risk_state.json")
 
+
+@contextlib.contextmanager
+def _state_lock():
+    """Exclusive inter-process lock beside the state file (POSIX flock)."""
+    _STATE_FILE.parent.mkdir(parents=True, exist_ok=True)
+    with open(_STATE_FILE.with_suffix(".lock"), "a") as fh:
+        fcntl.flock(fh, fcntl.LOCK_EX)
+        try:
+            yield
+        finally:
+            fcntl.flock(fh, fcntl.LOCK_UN)
+
 # MNG contract specs (CME/NYMEX Micro Henry Hub Natural Gas)
 MNG_TICK_SIZE = 0.001
 MNG_TICK_VALUE = 1.00   # $1.00 per tick
@@ -34,6 +48,7 @@ class ContractSpec:
     tick_size: float
     tick_value: float
     initial_margin: float
+    per_share: bool = False   # stocks/ETFs: size in shares, capped by cash, not max_contracts
 
 
 CONTRACTS: dict[str, ContractSpec] = {
@@ -43,6 +58,8 @@ CONTRACTS: dict[str, ContractSpec] = {
     "MGC": ContractSpec(0.10, 1.00, 2500.0),
     # 1OZ: COMEX 1-Ounce Gold, 1 troy oz, tick 0.25 = $0.25. Margin approximate.
     "1OZ": ContractSpec(0.25, 0.25, 400.0),
+    # US stocks/ETFs (IBKR SMART): 1 share, tick $0.01. Sized in shares, capped by cash.
+    "GLD": ContractSpec(0.01, 0.01, 0.0, per_share=True),
     # Add QG, NG, etc. here as needed
 }
 
@@ -83,6 +100,10 @@ class RiskEngine:
         daily_loss_limit_pct: Fraction at which the day kill-switch fires (e.g. 0.03 = 3%).
         max_open_positions: Hard cap on simultaneous open positions.
         max_contracts_per_symbol: Hard cap per symbol regardless of sizing math.
+        min_one_max_risk_pct: Opt-in small-account rule. When sizing gives 0 contracts,
+            take 1 contract anyway if its risk is <= this fraction of equity
+            (0 = off, the default). Research 2026-11-29: 1OZ at 2% sizing with this at
+            5% → 2025-26 +34% / max DD 3% vs +3% when skipping; worst streak 4 losses.
 
     Example:
         engine = RiskEngine(max_risk_per_trade_pct=0.01, daily_loss_limit_pct=0.03)
@@ -97,8 +118,10 @@ class RiskEngine:
         daily_loss_limit_pct: float = 0.03,
         max_open_positions: int = 2,
         max_contracts_per_symbol: int = 5,
+        min_one_max_risk_pct: float = 0.0,
     ) -> None:
         self._risk_pct = max_risk_per_trade_pct
+        self._min_one_pct = min_one_max_risk_pct
         self._daily_limit_pct = daily_loss_limit_pct
         self._max_positions = max_open_positions
         self._max_contracts = max_contracts_per_symbol
@@ -138,7 +161,7 @@ class RiskEngine:
         # ── Kill switch ───────────────────────────────────────────────────────
         daily_loss = self._state.get("realized_pnl", 0.0)
         limit = account_equity * self._daily_limit_pct
-        if daily_loss <= -limit:
+        if daily_loss <= -limit:  # account-wide: _refresh_day re-read the shared file
             log.warning(
                 "KILL SWITCH: daily loss %.2f exceeds limit %.2f — no new entries today",
                 daily_loss,
@@ -164,9 +187,25 @@ class RiskEngine:
             return None
 
         contracts = self._size_contracts(signal, account_equity, spec)
+        if contracts <= 0 and self._min_one_pct > 0:
+            one = abs(signal.entry_price - signal.stop_loss) / spec.tick_size * spec.tick_value
+            if one <= account_equity * self._min_one_pct:
+                log.info("Min-one rule: 1 contract risks $%.2f (%.1f%% of equity, cap %.1f%%)",
+                         one, 100 * one / account_equity, 100 * self._min_one_pct)
+                contracts = 1
         if contracts <= 0:
             log.info("Rejected: sized to 0 contracts (stop too wide or equity too low)")
             return None
+
+        # ── Shares: cap by buying power (IBKR AvailableFunds) ─────────────────
+        if spec.per_share and available_margin is not None:
+            affordable = math.floor(available_margin / max(signal.entry_price, 1e-9))
+            if affordable < contracts:
+                log.info("Shares capped by available funds: %d -> %d", contracts, affordable)
+                contracts = affordable
+            if contracts <= 0:
+                log.info("Rejected: available funds $%.2f buy 0 shares", available_margin)
+                return None
 
         # ── Margin check ──────────────────────────────────────────────────────
         if available_margin is not None:
@@ -197,7 +236,16 @@ class RiskEngine:
         )
 
     def record_pnl(self, pnl: float) -> None:
-        """Call after each trade closes to update the kill-switch accumulator."""
+        """Call after each trade closes to update the kill-switch accumulator.
+
+        Read-modify-write under a file lock, so several runner processes (one per
+        symbol) share one account-wide daily total.
+        """
+        with _state_lock():
+            self._record_pnl_locked(pnl)
+
+    def _record_pnl_locked(self, pnl: float) -> None:
+        self._state = self._load_state()
         today = session_date_str()
         if self._state.get("date") != today:
             # Start the new day here too; otherwise a loss recorded before the day's
@@ -224,13 +272,19 @@ class RiskEngine:
             return 0
         dollar_risk_per_contract = ticks_at_risk * spec.tick_value
         raw = math.floor(risk_dollars / dollar_risk_per_contract)
+        if spec.per_share:
+            # Shares: no contract cap, but never more notional than equity (no leverage).
+            return max(0, min(raw, math.floor(equity / max(signal.entry_price, 1e-9))))
         return max(0, min(raw, self._max_contracts))
 
     def _refresh_day(self, today: str, equity: float) -> None:
-        if self._state.get("date") != today:
-            log.info("New trading day %s — resetting daily P&L accumulator", today)
-            self._state = {"date": today, "realized_pnl": 0.0, "equity_at_open": equity}
-            self._save_state()
+        # Re-read first: other runner processes may have recorded P&L since.
+        with _state_lock():
+            self._state = self._load_state()
+            if self._state.get("date") != today:
+                log.info("New trading day %s — resetting daily P&L accumulator", today)
+                self._state = {"date": today, "realized_pnl": 0.0, "equity_at_open": equity}
+                self._save_state()
 
     def _load_state(self) -> dict:
         _STATE_FILE.parent.mkdir(exist_ok=True)
@@ -242,4 +296,7 @@ class RiskEngine:
         return {}
 
     def _save_state(self) -> None:
-        _STATE_FILE.write_text(json.dumps(self._state, indent=2))
+        _STATE_FILE.parent.mkdir(exist_ok=True)
+        tmp = _STATE_FILE.with_suffix(".tmp")
+        tmp.write_text(json.dumps(self._state, indent=2))
+        tmp.replace(_STATE_FILE)   # atomic: a reader never sees a half-written file

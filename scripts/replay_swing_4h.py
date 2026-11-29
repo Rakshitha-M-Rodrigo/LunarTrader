@@ -30,7 +30,8 @@ from bot.research.sim import ExitCfg, run_signals  # noqa: E402
 from bot.research.specs import SPECS  # noqa: E402
 from bot.research.strategies import prepare, trendline_signals  # noqa: E402
 from bot.risk.engine import RiskEngine  # noqa: E402
-from bot.runners.swing_4h import Swing4HController, market_open  # noqa: E402
+from bot.execution.contracts import STOCKS as STOCK_SYMS  # noqa: E402
+from bot.runners.swing_4h import Swing4HController, market_open, stock_market_open  # noqa: E402
 from bot.strategies.base import Side  # noqa: E402
 from bot.strategies.trendline_break_4h import TrendlineBreak4H  # noqa: E402
 
@@ -120,6 +121,9 @@ class Quiet:
 
 
 def hourly(data, sym):
+    if sym in STOCK_SYMS:
+        from scripts.research_universe import load_1h
+        return load_1h(sym)
     s = load_5m(data, sym).set_index("start")
     return s.groupby(s.index.floor("1h")).agg(open=("open", "first"), high=("high", "max"),
                                               low=("low", "min"), close=("close", "last"),
@@ -137,12 +141,17 @@ async def replay(sym, start, data, signal_symbol=None):
     strat = TrendlineBreak4H(sym, {"tick_size": spec.tick})
     ctl = Swing4HController(strat, RiskEngine(max_contracts_per_symbol=1), broker, Quiet(),
                             PortfolioTracker(), tmp / "state.json", signal_symbol=signal_symbol)
-    fr = load_frames(data, signal_symbol or sym, ("4H", "D"))
+    if sym in STOCK_SYMS:
+        from scripts.backtest_ibkr_swing import frames_from_1h
+        fr = frames_from_1h(b1h)
+    else:
+        fr = load_frames(data, signal_symbol or sym, ("4H", "D"))
     ends = fr["4H"]["end"]
     ends = ends[ends >= pd.Timestamp(start, tz="UTC")]
     for e in ends:
         now = e + pd.Timedelta(minutes=2)
-        while not market_open(now):            # same rule as the live runner
+        is_open = stock_market_open if sym in STOCK_SYMS else market_open
+        while not is_open(now):                # same rule as the live runner
             now += pd.Timedelta(hours=1)
         broker.advance(now)
         await ctl.tick(now)

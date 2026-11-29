@@ -21,10 +21,11 @@ from datetime import date
 from dataclasses import dataclass
 
 import pandas as pd
-from ib_async import IB, Future, LimitOrder, MarketOrder, StopOrder, Order as IBOrder, util
+from ib_async import IB, Future, LimitOrder, MarketOrder, StopLimitOrder, StopOrder, Order as IBOrder, util
 from ib_async.util import UNSET_DOUBLE
 
 from bot.execution.contracts import (
+    is_stock, stock_contract,
     EXCHANGES, ContractInfo, continuous, list_contract_infos, needs_roll, resolve_tradeable,
 )
 from bot.risk.engine import CONTRACTS, Order
@@ -36,6 +37,10 @@ MAX_SPREAD_TICKS = 6     # wider bid/ask = quote too thin to price a basis from
 CONTRACT_TTL = 6 * 3600  # seconds before re-resolving the tradeable month
 # IBKR informational codes that may appear on a successful modification
 INFO_CODES = {399, 2109, 10349}
+# 2109 = "outsideRth ignored": harmless for futures, but for a stock stop it means the
+# stop will NOT work pre/post-market, so it is a failure there.
+STOCK_FATAL_CODES = {2109}
+STOCK_STOP_LIMIT_OFFSET = 0.01   # stop-limit limit price 1% beyond the trigger
 
 
 @dataclass
@@ -114,7 +119,11 @@ class IBKRBroker:
         action = "BUY" if order.side == Side.LONG else "SELL"
         reverse_action = "SELL" if order.side == Side.LONG else "BUY"
 
-        if entry_type == "market":
+        if is_stock(order.symbol):
+            # IBKR rejects market orders outside regular hours, and the owner trades
+            # pre/post-market: marketable limit entry, all legs outsideRth.
+            parent = await self._stock_bracket(action, reverse_action, order)
+        elif entry_type == "market":
             parent = self._market_bracket(action, reverse_action, order)
         else:
             # Entry — limit at signal price
@@ -158,6 +167,39 @@ class IBKRBroker:
                                    if f.commissionReport and f.commissionReport.commission),
                 ))
         return result
+
+    async def _stock_bracket(self, action: str, reverse_action: str, order: Order,
+                             max_slip: float = 0.002) -> list:
+        """Marketable-limit parent (bid/ask +/- 0.2%) + LMT target + STP stop, all
+        outsideRth=True so they work 04:00-20:00 ET. The stop must be verified on
+        paper outside RTH: IBKR simulates stop triggers for US stocks there.
+        """
+        qty = order.contracts
+        ref = None
+        try:
+            c = await self._qualify_contract(order.symbol)
+            [tk] = await self._ib.reqTickersAsync(c)
+            ref = tk.ask if action == "BUY" else tk.bid
+            ref = ref if ref and ref == ref and ref > 0 else None
+        except Exception:
+            ref = None
+        ref = ref or order.signal.entry_price
+        lmt = round(ref * (1 + max_slip) if action == "BUY" else ref * (1 - max_slip), 2)
+        pid = self._ib.client.getReqId()
+        parent = LimitOrder(action, qty, lmt, orderId=pid, transmit=False, tif="DAY", outsideRth=True)
+        tp = LimitOrder(reverse_action, qty, round(order.take_profit, 2), orderId=self._ib.client.getReqId(),
+                        parentId=pid, transmit=False, tif="GTC", outsideRth=True)
+        # IBKR only triggers stock stops outside RTH as STOP LIMIT (plain STP gets 2109).
+        sl = StopLimitOrder(reverse_action, qty, self._stop_limit(order.stop_loss, reverse_action),
+                            round(order.stop_loss, 2), orderId=self._ib.client.getReqId(),
+                            parentId=pid, transmit=True, tif="GTC", outsideRth=True)
+        return [parent, tp, sl]
+
+    @staticmethod
+    def _stop_limit(stop: float, action: str) -> float:
+        """Limit price for a stock stop-limit: 1% beyond the trigger (worse side)."""
+        off = STOCK_STOP_LIMIT_OFFSET
+        return round(stop * (1 - off) if action == "SELL" else stop * (1 + off), 2)
 
     def _market_bracket(self, action: str, reverse_action: str, order: Order) -> list:
         """Market parent + limit take-profit + stop-loss, transmitted as one group."""
@@ -204,18 +246,22 @@ class IBKRBroker:
         Example:
             await broker.modify_stop("MGC", 3612.4)
         """
-        stops = self._working(symbol, "STP")
+        stops = self._working(symbol, "STP LMT" if is_stock(symbol) else "STP")
         if not stops:
             log.warning("modify_stop: no working stop order found for %s", symbol)
             return False
         ok = True
         for t in stops:
-            new = round(new_stop, 4)
+            stock = is_stock(symbol)
+            new = round(new_stop, 2 if stock else 4)
             o = copy.copy(t.order)           # never mutate the cached broker view
             o.auxPrice = new
+            if stock:                         # keep the stop-limit's limit 1% beyond the trigger
+                o.lmtPrice = self._stop_limit(new, o.action)
             o.transmit = True
             acked = await self._send_and_confirm(
-                t, o, lambda t=t: abs(t.order.auxPrice - new) < 1e-9)
+                t, o, lambda t=t: abs(t.order.auxPrice - new) < 1e-9,
+                fatal=STOCK_FATAL_CODES if stock else frozenset())
             log.info("Stop for %s -> %.4f (orderId=%s) %s", symbol, new, t.order.orderId,
                      "accepted" if acked else "NOT CONFIRMED")
             ok = ok and acked
@@ -226,7 +272,8 @@ class IBKRBroker:
                 if t.contract.symbol == symbol and not t.isDone()
                 and (order_type is None or t.order.orderType == order_type)]
 
-    async def _send_and_confirm(self, trade, order, confirmed, timeout: float = 5.0) -> bool:
+    async def _send_and_confirm(self, trade, order, confirmed, timeout: float = 5.0,
+                                fatal: frozenset | set = frozenset()) -> bool:
         """Send a modification and wait for IBKR's echo.
 
         ib_async appends a local "Modify" log entry on send, so log growth alone
@@ -241,7 +288,8 @@ class IBKRBroker:
         while asyncio.get_event_loop().time() < deadline:
             if confirmed():
                 return True
-            if any(e.errorCode and e.errorCode not in INFO_CODES for e in trade.log[n_log:]):
+            if any(e.errorCode and (e.errorCode not in INFO_CODES or e.errorCode in fatal)
+                   for e in trade.log[n_log:]):
                 return False
             if trade.isDone() and trade.orderStatus.status != "Filled":
                 return False
@@ -314,6 +362,14 @@ class IBKRBroker:
         return sorted(out, key=lambda x: x[3])
 
     async def close_position(self, symbol: str, timeout: float = 30.0) -> float | None:
+        if is_stock(symbol):
+            # Swing runner never calls this for stocks (no rolls). Market orders are
+            # rejected outside RTH, so refuse rather than half-close.
+            log.error("close_position(%s): not supported for stocks — close in TWS", symbol)
+            return None
+        return await self._close_future(symbol, timeout)
+
+    async def _close_future(self, symbol: str, timeout: float = 30.0) -> float | None:
         """Flatten `symbol` without ever leaving it unprotected.
 
         If a working bracket stop exists, it is converted in place to a market
@@ -389,6 +445,8 @@ class IBKRBroker:
 
     async def roll_target(self, symbol: str) -> ContractInfo | None:
         """Contract to roll the held position into today, or None if no roll is due."""
+        if is_stock(symbol):
+            return None   # stocks never expire
         held = await self.held_contract(symbol)
         if held is None:
             return None
@@ -409,7 +467,7 @@ class IBKRBroker:
         return None
 
     async def basis(self, symbol: str, held: bool = False) -> float | None:
-        """Price of a specific month minus the continuous-future price.
+        """Price of a specific month minus the continuous-future price (stocks: 0.0).
 
         Args:
             held: True = the month currently held (for trailing an open position);
@@ -420,6 +478,8 @@ class IBKRBroker:
             (no quotes needed). None when the months differ and a quote is
             missing (caller must not act on unconverted levels).
         """
+        if is_stock(symbol):
+            return 0.0
         trade_c = await self._qualify_contract(symbol)
         if held:
             hc = next((p.contract for p in self._ib.positions()
@@ -485,9 +545,10 @@ class IBKRBroker:
         Example:
             df = await broker.history_1h("MGC", "1 Y")
         """
-        contract = continuous(symbol)
+        contract = stock_contract(symbol) if is_stock(symbol) else continuous(symbol)
         await self._ib.qualifyContractsAsync(contract)
         # CONTFUT history spans rolls; endDateTime must be "" for continuous futures.
+        # Stocks: useRTH=False includes pre/post-market bars, as in research.
         raw = await self._ib.reqHistoricalDataAsync(
             contract, endDateTime="", durationStr=duration, barSizeSetting="1 hour",
             whatToShow="TRADES", useRTH=False, formatDate=2,
@@ -515,6 +576,12 @@ class IBKRBroker:
         Cached for CONTRACT_TTL so a long-running process picks up the next
         month after a roll date without a restart.
         """
+        if is_stock(symbol):
+            if symbol not in self._contracts:
+                c = stock_contract(symbol)
+                await self._ib.qualifyContractsAsync(c)
+                self._contracts[symbol] = (c, float("inf"))
+            return self._contracts[symbol][0]
         if symbol not in EXCHANGES:
             raise ValueError(f"No contract mapping for: {symbol}")
         cached = self._contracts.get(symbol)

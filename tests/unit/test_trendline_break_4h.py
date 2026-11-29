@@ -352,3 +352,21 @@ class TestAdaptiveSessionGate:
         hard, _ = trendline_signals(prep, "break_cont", "D", skip_sessions=((22, 2),))
         assert gated[-1] == 1 and (gated[:-1] == 0).all()   # only the 2.5x bar survives
         assert (hard == 0).all()
+
+
+class TestStockSchedule:
+    """Stocks: extended hours 04:00-20:00 ET Mon-Fri; post-market bar acted on at 04:02."""
+
+    def test_stock_hours(self):
+        from bot.runners.swing_4h import stock_market_open
+        t = lambda s: pd.Timestamp(s, tz="America/New_York")
+        assert stock_market_open(t("2026-12-01 04:00")) and stock_market_open(t("2026-12-01 19:59"))
+        assert not stock_market_open(t("2026-12-01 20:00")) and not stock_market_open(t("2026-12-01 03:59"))
+        assert not stock_market_open(t("2026-12-05 10:00"))          # Saturday
+
+    def test_stock_next_run(self):
+        from swing_main import STOCK_BOUNDARY_HOURS, next_run
+        from zoneinfo import ZoneInfo
+        et = ZoneInfo("America/New_York")
+        r = next_run(datetime(2026, 12, 1, 18, 5, tzinfo=et), STOCK_BOUNDARY_HOURS)
+        assert (r.day, r.hour, r.minute) == (2, 4, 2)

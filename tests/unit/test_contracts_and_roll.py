@@ -1,3 +1,4 @@
+import json
 """Tests for contract selection/roll rules, symbol-scoped broker exits, and controller rolls."""
 
 import asyncio
@@ -499,3 +500,81 @@ def test_roll_aborts_when_shifted_target_already_reached(env):
     save_state(tmp / "swing.json", st)
     status = _run(_ctl(tmp, br, StubStrategy()).tick(now))
     assert "roll-flat (shifted target already reached)" in status and br.placed == []
+
+
+class TestMinOneContract:
+    """Opt-in small-account rule: 1 contract when sizing gives 0 but risk <= cap."""
+
+    def _sig(self, stop):
+        from bot.strategies.base import Side, Signal
+        return Signal(Side.LONG, "1OZ", 4000.0, stop, 4400.0, "t", "4H", "TrendlineBreak4H")
+
+    def test_off_by_default(self, tmp_path, monkeypatch):
+        monkeypatch.setattr(risk_mod, "_STATE_FILE", tmp_path / "r.json")
+        r = RiskEngine(max_risk_per_trade_pct=0.02)
+        assert r.approve(self._sig(3900.0), 2150.0, []) is None      # $100 risk > $43 budget
+
+    def test_takes_one_within_cap_and_rejects_beyond(self, tmp_path, monkeypatch):
+        monkeypatch.setattr(risk_mod, "_STATE_FILE", tmp_path / "r.json")
+        r = RiskEngine(max_risk_per_trade_pct=0.02, min_one_max_risk_pct=0.05)
+        assert r.approve(self._sig(3900.0), 2150.0, []).contracts == 1   # $100 = 4.7%
+        assert r.approve(self._sig(3880.0), 2150.0, []) is None          # $120 = 5.6%
+
+
+def test_kill_switch_is_shared_across_runner_processes(tmp_path, monkeypatch):
+    """Two engines (= two symbol runners) add to one daily total; neither overwrites the other."""
+    from bot.strategies.base import Side, Signal
+    monkeypatch.setattr(risk_mod, "_STATE_FILE", tmp_path / "risk.json")
+    a, b = RiskEngine(daily_loss_limit_pct=0.03), RiskEngine(daily_loss_limit_pct=0.03)
+    a.record_pnl(-200.0)
+    b.record_pnl(-150.0)                       # b never saw a's loss in memory
+    sig = Signal(Side.LONG, "MGC", 3000.0, 2990.0, 3100.0, "t", "4H", "TrendlineBreak4H")
+    assert a.approve(sig, account_equity=10_000, open_positions=[]) is None   # -350 > 3% of 10k
+    assert json.loads((tmp_path / "risk.json").read_text())["realized_pnl"] == -350.0
+
+
+def test_shares_sized_by_risk_and_capped_by_cash(tmp_path, monkeypatch):
+    from bot.strategies.base import Side, Signal
+    monkeypatch.setattr(risk_mod, "_STATE_FILE", tmp_path / "risk.json")
+    r = RiskEngine(max_risk_per_trade_pct=0.02, max_contracts_per_symbol=5)
+    o = r.approve(Signal(Side.LONG, "GLD", 370.0, 364.0, 394.0, "t", "4H", "x"), 2150.0, [])
+    assert o.contracts == 5            # $43 / $6 = 7 shares, cash cap 2150/370 = 5
+    o = r.approve(Signal(Side.LONG, "GLD", 100.0, 99.0, 104.0, "t", "4H", "x"), 2150.0, [])
+    assert o.contracts == 21           # $43 / $1 = 43, cash cap 21 (> max_contracts 5: shares exempt)
+
+
+class TestStockOrders:
+    """GLD: stop-limit stops (work outside RTH), 2109 is a failure, shares fit buying power."""
+
+    def test_stock_bracket_uses_stop_limit_outside_rth(self):
+        from bot.risk.engine import Order
+        from bot.strategies.base import Side, Signal
+        b = IBKRBroker()
+        b._ib = MagicMock()
+        b._ib.client.getReqId.side_effect = iter(range(100, 200))
+        b._ib.reqTickersAsync = AsyncMock(return_value=[SimpleNamespace(ask=370.10, bid=370.00)])
+        b._ib.qualifyContractsAsync = AsyncMock()
+        sig = Signal(Side.LONG, "GLD", 370.0, 364.0, 394.0, "t", "4H", "x")
+        legs = _run(b._stock_bracket("BUY", "SELL", Order(sig, 5, 364.0, 394.0)))
+        parent, tp, sl = legs
+        assert parent.orderType == "LMT" and parent.lmtPrice == round(370.10 * 1.002, 2)
+        assert sl.orderType == "STP LMT" and sl.auxPrice == 364.0 and sl.lmtPrice == 360.36
+        assert all(o.outsideRth for o in legs) and sl.transmit and not parent.transmit
+
+    def test_2109_fails_stock_stop_move(self):
+        b = IBKRBroker()
+        b._ib = MagicMock()
+        t = _trade("GLD", otype="STP LMT")
+        t.order.action = "SELL"
+        t.order.lmtPrice = 360.0
+        b._ib.placeOrder.side_effect = _reject(t, code=2109)
+        b._ib.openTrades.return_value = [t]
+        assert _run(b.modify_stop("GLD", 366.0)) is False
+
+    def test_shares_capped_by_available_funds(self, tmp_path, monkeypatch):
+        from bot.strategies.base import Side, Signal
+        monkeypatch.setattr(risk_mod, "_STATE_FILE", tmp_path / "risk.json")
+        r = RiskEngine(max_risk_per_trade_pct=0.02)
+        o = r.approve(Signal(Side.LONG, "GLD", 100.0, 99.0, 104.0, "t", "4H", "x"), 2150.0, [],
+                      available_margin=800.0)
+        assert o.contracts == 8

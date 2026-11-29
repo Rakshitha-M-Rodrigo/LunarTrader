@@ -19,6 +19,8 @@ class Config(BaseSettings):
     daily_loss_limit_pct: float = Field(default=0.03, ge=0.01, le=0.10)
     max_open_positions: int = Field(default=2, ge=1, le=10)
     max_contracts_per_symbol: int = Field(default=5, ge=1, le=50)
+    # Opt-in: take 1 contract when sizing gives 0 and its risk <= this (0 = off).
+    min_one_max_risk_pct: float = Field(default=0.0, ge=0.0, le=0.08)
 
     # Notifications (optional — both channels work independently)
     telegram_bot_token: str = ""

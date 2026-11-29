@@ -116,6 +116,16 @@ def market_open(now: pd.Timestamp) -> bool:
     return True
 
 
+def stock_market_open(now: pd.Timestamp) -> bool:
+    """US stock extended hours: Mon-Fri 04:00-20:00 ET (holidays not modelled).
+
+    Example:
+        stock_market_open(pd.Timestamp("2026-12-01 05:00", tz="America/New_York"))  # True
+    """
+    et = now.tz_convert("America/New_York")
+    return et.weekday() < 5 and 4 * 60 <= et.hour * 60 + et.minute < 20 * 60
+
+
 class Swing4HController:
     """Stateful 4H swing loop for one symbol.
 
@@ -149,6 +159,8 @@ class Swing4HController:
         self.state = load_state(state_path)
         self.symbol = strategy.symbol
         self.signal_symbol = signal_symbol or strategy.symbol
+        from bot.execution.contracts import is_stock
+        self._is_open = stock_market_open if is_stock(self.symbol) else market_open
         self._warned_short = False
         if self.state.is_open and not self.state.pending:
             self._seed_tracker(self.state.entry, self.state.contracts)
@@ -159,7 +171,7 @@ class Swing4HController:
         """Run one decision cycle. Returns a short status string (logged + tested)."""
         if hasattr(self.broker, "is_connected") and not self.broker.is_connected():
             return "disconnected"
-        if not market_open(now):
+        if not self._is_open(now):
             return "market-closed"
         bars_1h = await self.broker.history_1h(self.signal_symbol, self.history)
         bars = session_4h_bars(bars_1h, now)

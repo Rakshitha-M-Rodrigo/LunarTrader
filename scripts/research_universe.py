@@ -49,6 +49,14 @@ UNIVERSE = [
     ("Grains", "ZC", "ZC"), ("Grains", "ZS", "ZS"), ("Grains", "ZW", "ZW"),
     ("Equity index", "ES", "MES"), ("Equity index", "NQ", "MNQ"),
     ("Equity index", "RTY", "M2K"), ("Equity index", "YM", "MYM"),
+    ("Equity index", "NKD", "MNK"),
+    ("Grains", "ZC", "MZC"), ("Grains", "ZS", "MZS"), ("Grains", "ZW", "MZW"),
+    ("Grains", "KE", "KE"), ("Grains", "ZO", "ZO"), ("Grains", "ZL", "MZL"), ("Grains", "ZM", "MZM"),
+    ("Energy", "HO", "MHO"), ("Energy", "RB", "MRB"), ("Crude", "CL", "QM"), ("Nat gas", "NG", "QG"),
+    ("Metals", "PA", "PA"), ("Livestock", "HE", "HE"), ("Livestock", "LE", "LE"), ("Livestock", "GF", "GF"),
+    ("Rates", "ZT", "ZT"), ("Rates", "ZF", "ZF"), ("Rates", "SR3", "SR3"),
+    ("FX", "6S", "6S"), ("FX", "6N", "6N"), ("FX", "6M", "6M"), ("FX", "6L", "6L"),
+    ("Crypto", "ETH", "MET"), ("Crypto", "SOL", "MSL"), ("Crypto", "XRP", "XRP"),
 ] + [("Stock/ETF", t, t) for t in sorted(STOCKS)]
 
 
