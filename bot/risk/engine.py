@@ -38,6 +38,11 @@ class ContractSpec:
 
 CONTRACTS: dict[str, ContractSpec] = {
     "MNG": ContractSpec(MNG_TICK_SIZE, MNG_TICK_VALUE, MNG_INITIAL_MARGIN),
+    # MGC: COMEX Micro Gold, 10 oz, tick 0.10 = $1.00. Margin approximate (CME
+    # changes it often); IBKR's AvailableFunds is the real check at runtime.
+    "MGC": ContractSpec(0.10, 1.00, 2500.0),
+    # 1OZ: COMEX 1-Ounce Gold, 1 troy oz, tick 0.25 = $0.25. Margin approximate.
+    "1OZ": ContractSpec(0.25, 0.25, 400.0),
     # Add QG, NG, etc. here as needed
 }
 
@@ -193,6 +198,12 @@ class RiskEngine:
 
     def record_pnl(self, pnl: float) -> None:
         """Call after each trade closes to update the kill-switch accumulator."""
+        today = session_date_str()
+        if self._state.get("date") != today:
+            # Start the new day here too; otherwise a loss recorded before the day's
+            # first approve() would be wiped by approve()'s day reset.
+            self._state = {"date": today, "realized_pnl": 0.0,
+                           "equity_at_open": self._state.get("equity_at_open", 0.0)}
         self._state["realized_pnl"] = self._state.get("realized_pnl", 0.0) + pnl
         self._save_state()
         log.info("Recorded P&L %.2f | session total: %.2f", pnl, self._state["realized_pnl"])

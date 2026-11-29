@@ -24,6 +24,8 @@ from typing import Awaitable, Callable
 import pandas as pd
 from ib_async import IB, Future, RealTimeBarList, util
 
+from bot.execution.contracts import resolve_tradeable
+
 log = logging.getLogger(__name__)
 
 BarCallback = Callable[[str, pd.DataFrame], Awaitable[None]]
@@ -109,8 +111,7 @@ class IBKRFeed:
             bars_needed = self._history_bars
             duration = f"{max(5, bars_needed * bar_minutes // (60 * 6))} D"
 
-            contract = self._resolve_contract(symbol)
-            await self._ib.qualifyContractsAsync(contract)
+            contract = await resolve_tradeable(self._ib, symbol)
 
             raw = await self._ib.reqHistoricalDataAsync(
                 contract,
@@ -129,7 +130,7 @@ class IBKRFeed:
 
     async def _start_rt_subscriptions(self) -> None:
         for symbol, sub in self._subscriptions.items():
-            contract = self._resolve_contract(symbol)
+            contract = await resolve_tradeable(self._ib, symbol)
             rt = self._ib.reqRealTimeBars(contract, 5, "TRADES", False)
             self._rt_bars[symbol] = rt
             rt.updateEvent += self._make_bar_handler(symbol)
@@ -175,6 +176,8 @@ class IBKRFeed:
 
     @staticmethod
     def _resolve_contract(symbol: str):
+        """Unqualified contract template (kept for callers). Live code uses
+        bot.execution.contracts.resolve_tradeable, which picks a specific month."""
         # CONTRACT ROLL: before returning the contract, check whether the front-month
         # is within the roll window using bot.utils.contract_roll.should_roll().
         # If True, advance to next_contract_month() before constructing the Future.

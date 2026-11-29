@@ -18,6 +18,8 @@ from pathlib import Path
 import pandas as pd
 from ib_async import IB, Future, util
 
+from bot.execution.contracts import continuous
+
 log = logging.getLogger(__name__)
 
 _CACHE_DIR = Path("logs/bar_cache")
@@ -86,7 +88,8 @@ class IBKRHistoryLoader:
         ib = IB()
         try:
             await ib.connectAsync(self._host, self._port, clientId=self._client_id)
-            contract = self._resolve_contract(symbol)
+            # Continuous future: spans rolls (an expiry-less Future is ambiguous).
+            contract = continuous(symbol)
             await ib.qualifyContractsAsync(contract)
 
             bars = await ib.reqHistoricalDataAsync(

@@ -14,15 +14,27 @@ Example:
 """
 
 import asyncio
+import copy
 import logging
+import time
+from datetime import date
 from dataclasses import dataclass
 
-from ib_async import IB, Future, LimitOrder, StopOrder, Order as IBOrder, util
+import pandas as pd
+from ib_async import IB, Future, LimitOrder, MarketOrder, StopOrder, Order as IBOrder, util
+from ib_async.util import UNSET_DOUBLE
 
+from bot.execution.contracts import (
+    EXCHANGES, ContractInfo, continuous, list_contract_infos, needs_roll, resolve_tradeable,
+)
 from bot.risk.engine import Order
 from bot.strategies.base import Side
 
 log = logging.getLogger(__name__)
+
+CONTRACT_TTL = 6 * 3600  # seconds before re-resolving the tradeable month
+# IBKR informational codes that may appear on a successful modification
+INFO_CODES = {399, 2109, 10349}
 
 
 @dataclass
@@ -55,6 +67,7 @@ class IBKRBroker:
         self._port = port
         self._client_id = client_id
         self._ib = IB()
+        self._contracts: dict = {}
 
     async def connect(self) -> None:
         log.info("Connecting to IB Gateway %s:%d (clientId=%d)…", self._host, self._port, self._client_id)
@@ -85,11 +98,13 @@ class IBKRBroker:
         """Return list of current open positions."""
         return list(self._ib.positions())
 
-    async def place_bracket(self, order: Order) -> list[Fill]:
+    async def place_bracket(self, order: Order, entry_type: str = "limit") -> list[Fill]:
         """Place a bracket order (entry + stop + take-profit atomically).
 
         Args:
             order: A risk-engine approved Order.
+            entry_type: "limit" (default, entry at signal price) or "market"
+                (swing strategies validated on next-bar-open market fills).
 
         Returns:
             List of Fill objects (one per leg that fills, typically one for entry).
@@ -98,14 +113,17 @@ class IBKRBroker:
         action = "BUY" if order.side == Side.LONG else "SELL"
         reverse_action = "SELL" if order.side == Side.LONG else "BUY"
 
-        # Entry — limit at signal price (use market if slippage is acceptable)
-        parent = self._ib.bracketOrder(
-            action=action,
-            quantity=order.contracts,
-            limitPrice=round(order.signal.entry_price, 4),
-            takeProfitPrice=round(order.take_profit, 4),
-            stopLossPrice=round(order.stop_loss, 4),
-        )
+        if entry_type == "market":
+            parent = self._market_bracket(action, reverse_action, order)
+        else:
+            # Entry — limit at signal price
+            parent = self._ib.bracketOrder(
+                action=action,
+                quantity=order.contracts,
+                limitPrice=round(order.signal.entry_price, 4),
+                takeProfitPrice=round(order.take_profit, 4),
+                stopLossPrice=round(order.stop_loss, 4),
+            )
 
         fills = []
         for leg in parent:
@@ -126,35 +144,342 @@ class IBKRBroker:
 
         result = []
         for t in fills:
-            if t.fills:
-                f = t.fills[-1]
+            filled = int(t.orderStatus.filled or 0)
+            if filled > 0:
+                # orderStatus carries cumulative qty / average price across partial fills
                 result.append(Fill(
                     order_id=t.order.orderId,
                     symbol=order.symbol,
                     side=t.order.action,
-                    contracts=int(f.execution.shares),
-                    avg_fill_price=f.execution.avgPrice,
-                    commission=f.commissionReport.commission if f.commissionReport else 0.0,
+                    contracts=filled,
+                    avg_fill_price=float(t.orderStatus.avgFillPrice),
+                    commission=sum(f.commissionReport.commission for f in t.fills
+                                   if f.commissionReport and f.commissionReport.commission),
                 ))
         return result
 
+    def _market_bracket(self, action: str, reverse_action: str, order: Order) -> list:
+        """Market parent + limit take-profit + stop-loss, transmitted as one group."""
+        qty = order.contracts
+        pid = self._ib.client.getReqId()
+        parent = MarketOrder(action, qty, orderId=pid, transmit=False)
+        tp = LimitOrder(reverse_action, qty, round(order.take_profit, 4),
+                        orderId=self._ib.client.getReqId(), parentId=pid,
+                        transmit=False, tif="GTC")
+        sl = StopOrder(reverse_action, qty, round(order.stop_loss, 4),
+                       orderId=self._ib.client.getReqId(), parentId=pid,
+                       transmit=True, tif="GTC")
+        return [parent, tp, sl]
+
+    def is_connected(self) -> bool:
+        return self._ib.isConnected()
+
+    async def refresh_positions(self) -> None:
+        """Re-request positions from IBKR. The local cache is emptied on disconnect,
+        so a stale 0 must never be read as "flat".
+
+        Raises:
+            ConnectionError if not connected.
+        """
+        if not self._ib.isConnected():
+            raise ConnectionError("IBKR not connected")
+        await self._ib.reqPositionsAsync()
+
+    async def position_qty(self, symbol: str) -> int:
+        """Signed position size for `symbol` (long > 0, short < 0, flat 0), freshly requested.
+
+        Raises:
+            ConnectionError if not connected.
+        """
+        await self.refresh_positions()
+        return int(sum(p.position for p in self._ib.positions() if p.contract.symbol == symbol))
+
+    async def modify_stop(self, symbol: str, new_stop: float) -> bool:
+        """Move the working stop order(s) for `symbol` to `new_stop`.
+
+        Returns:
+            True if at least one working stop order was modified.
+
+        Example:
+            await broker.modify_stop("MGC", 3612.4)
+        """
+        stops = self._working(symbol, "STP")
+        if not stops:
+            log.warning("modify_stop: no working stop order found for %s", symbol)
+            return False
+        ok = True
+        for t in stops:
+            new = round(new_stop, 4)
+            o = copy.copy(t.order)           # never mutate the cached broker view
+            o.auxPrice = new
+            o.transmit = True
+            acked = await self._send_and_confirm(
+                t, o, lambda t=t: abs(t.order.auxPrice - new) < 1e-9)
+            log.info("Stop for %s -> %.4f (orderId=%s) %s", symbol, new, t.order.orderId,
+                     "accepted" if acked else "NOT CONFIRMED")
+            ok = ok and acked
+        return ok
+
+    def _working(self, symbol: str, order_type: str | None = None) -> list:
+        return [t for t in self._ib.openTrades()
+                if t.contract.symbol == symbol and not t.isDone()
+                and (order_type is None or t.order.orderType == order_type)]
+
+    async def _send_and_confirm(self, trade, order, confirmed, timeout: float = 5.0) -> bool:
+        """Send a modification and wait for IBKR's echo.
+
+        ib_async appends a local "Modify" log entry on send, so log growth alone
+        proves nothing. Success = `confirmed()` becomes true, which happens when
+        IBKR's openOrder echo copies the broker-side values onto trade.order
+        (or the order fills). Failure = an error code logged after the send,
+        the order ending unfilled, or timeout.
+        """
+        n_log = len(trade.log)                      # local "Modify" entries carry errorCode 0
+        self._ib.placeOrder(trade.contract, order)
+        deadline = asyncio.get_event_loop().time() + timeout
+        while asyncio.get_event_loop().time() < deadline:
+            if confirmed():
+                return True
+            if any(e.errorCode and e.errorCode not in INFO_CODES for e in trade.log[n_log:]):
+                return False
+            if trade.isDone() and trade.orderStatus.status != "Filled":
+                return False
+            await asyncio.sleep(0.2)
+        return False
+
+    async def last_fill_price(self, symbol: str) -> float | None:
+        """Price of the most recent execution for `symbol` this session, if any."""
+        fills = [f for f in self._ib.fills() if f.contract.symbol == symbol]
+        if not fills:
+            return None
+        return float(max(fills, key=lambda f: f.time).execution.avgPrice)
+
+    async def cancel_symbol_orders(self, symbol: str, wait: float = 0.0) -> int | bool:
+        """Cancel this client's working orders for `symbol` only.
+
+        Unlike cancel_all() (reqGlobalCancel), this never touches other
+        symbols' protective stops — e.g. the swing runner's MGC stop.
+
+        Args:
+            wait: 0 = fire and return the count; > 0 = wait up to `wait` seconds
+                  and return True only if every cancel is confirmed done.
+        """
+        working = self._working(symbol)
+        for t in working:
+            self._ib.cancelOrder(t.order)
+        if working:
+            log.info("Cancelling %d working order(s) for %s", len(working), symbol)
+        if not wait:
+            return len(working)
+        return await self._wait(lambda: all(t.isDone() for t in working), wait)
+
+    async def cancel_entry(self, symbol: str, wait: float = 10.0) -> str:
+        """Cancel an unfilled bracket parent (IBKR cancels its children with it).
+
+        Returns:
+            "cancelled", "filled" (parent filled before the cancel landed —
+            its children keep protecting it), "none" (no working parent), or "unknown".
+        """
+        parents = [t for t in self._working(symbol) if not t.order.parentId
+                   and t.order.orderType in ("MKT", "LMT")]
+        if not parents:
+            return "none"
+        for t in parents:
+            self._ib.cancelOrder(t.order)
+        if not await self._wait(lambda: all(t.isDone() for t in parents), wait):
+            return "unknown"
+        return "filled" if any(t.orderStatus.status == "Filled" for t in parents) else "cancelled"
+
+    async def executions_today(self, symbol: str) -> list[tuple[str, int, float, str, float]]:
+        """(side BUY/SELL, qty, price, iso time, commission) of today's executions for `symbol`.
+
+        IBKR only returns the current day's executions. Corrections reuse the
+        execId base with a new suffix; only the latest version is kept.
+        """
+        fills = await self._ib.reqExecutionsAsync()
+        latest: dict[str, object] = {}
+        for f in fills:
+            if f.contract.symbol != symbol:
+                continue
+            base = f.execution.execId.rsplit(".", 1)[0]
+            prev = latest.get(base)
+            if prev is None or f.execution.execId > prev.execution.execId:
+                latest[base] = f
+        out = []
+        for f in latest.values():
+            side = "BUY" if f.execution.side in ("BOT", "BUY") else "SELL"
+            comm = f.commissionReport.commission if f.commissionReport and f.commissionReport.commission else 0.0
+            out.append((side, int(f.execution.shares), float(f.execution.price), f.time.isoformat(), float(comm)))
+        return sorted(out, key=lambda x: x[3])
+
+    async def close_position(self, symbol: str, timeout: float = 30.0) -> float | None:
+        """Flatten `symbol` without ever leaving it unprotected.
+
+        If a working bracket stop exists, it is converted in place to a market
+        order: same order, same quantity, and IBKR's bracket cancels the target.
+        There is no cancel-then-resend window in which the stop could also fill
+        (flipping the position) or the close could fail with no stop left.
+        Only when no stop exists are the symbol's orders cancelled (and confirmed
+        cancelled) before a fresh market order is sized from re-requested positions.
+
+        Returns:
+            Average exit price, or None if nothing was closed or the fill was not
+            confirmed within `timeout` (caller must alert; any stop is untouched
+            unless it was the order converted to market).
+
+        Example:
+            px = await broker.close_position("MNG")
+        """
+        trades = []
+        for t in self._working(symbol, "STP"):
+            o = copy.copy(t.order)
+            o.orderType = "MKT"
+            o.auxPrice = UNSET_DOUBLE
+            o.transmit = True
+            if await self._send_and_confirm(
+                    t, o, lambda t=t: t.order.orderType == "MKT" or t.orderStatus.status == "Filled"):
+                log.info("Flattening %s: stop orderId=%s converted to market", symbol, t.order.orderId)
+                trades.append(t)
+            else:
+                log.warning("%s: IBKR did not accept STP->MKT for orderId=%s; stop still working",
+                            symbol, t.order.orderId)
+        if not trades:
+            # Fallback: cancel everything for the symbol, confirm, re-read positions, then close.
+            # If a stop fills during the cancel, the refreshed position is 0 and nothing is sent.
+            if not await self.cancel_symbol_orders(symbol, wait=min(10.0, timeout)):
+                log.error("close_position(%s): cancels not confirmed; not sending a close", symbol)
+                return None
+            await self.refresh_positions()
+            for p in self._ib.positions():
+                if p.contract.symbol != symbol or p.position == 0:
+                    continue
+                c = p.contract
+                c.exchange = EXCHANGES.get(symbol, c.exchange)
+                action = "SELL" if p.position > 0 else "BUY"
+                trades.append(self._ib.placeOrder(c, MarketOrder(action, abs(p.position))))
+                log.info("Flattening %s: %s %d (market)", symbol, action, abs(p.position))
+            if not trades:
+                return None
+        await self._wait(lambda: all(t.isDone() for t in trades), timeout)
+        if not all(t.orderStatus.status == "Filled" for t in trades):
+            log.error("close_position(%s): fill not confirmed", symbol)
+            return None
+        qty = sum(t.orderStatus.filled for t in trades)
+        return float(sum(t.orderStatus.avgFillPrice * t.orderStatus.filled for t in trades) / qty)
+
+    async def _wait(self, cond, timeout: float) -> bool:
+        deadline = asyncio.get_event_loop().time() + timeout
+        while not cond():
+            if asyncio.get_event_loop().time() >= deadline:
+                return False
+            await asyncio.sleep(0.2)
+        return True
+
+    async def held_contract(self, symbol: str) -> ContractInfo | None:
+        """ContractInfo of the month currently held for `symbol` (None if flat)."""
+        held = [p.contract for p in self._ib.positions() if p.contract.symbol == symbol and p.position]
+        if not held:
+            return None
+        infos, _ = await list_contract_infos(self._ib, symbol)
+        by_id = {i.con_id: i for i in infos}
+        c = held[0]
+        return by_id.get(c.conId) or ContractInfo(c.conId, c.lastTradeDateOrContractMonth,
+                                                   c.lastTradeDateOrContractMonth[:6])
+
+    async def roll_target(self, symbol: str) -> ContractInfo | None:
+        """Contract to roll the held position into today, or None if no roll is due."""
+        held = await self.held_contract(symbol)
+        if held is None:
+            return None
+        infos, _ = await list_contract_infos(self._ib, symbol)
+        return needs_roll(symbol, held, infos, date.today())
+
+    def refresh_contract(self, symbol: str) -> None:
+        """Drop the cached tradeable month so the next call re-resolves it."""
+        self._contracts.pop(symbol, None)
+
+    async def quote(self, symbol: str) -> float | None:
+        """Last (or bid/ask mid) price of the current tradeable month."""
+        c = await self._qualify_contract(symbol)
+        [tk] = await self._ib.reqTickersAsync(c)
+        for px in (tk.last, tk.marketPrice(), (tk.bid + tk.ask) / 2 if tk.bid and tk.ask else None):
+            if px is not None and px == px and px > 0:
+                return float(px)
+        return None
+
+    async def basis(self, symbol: str, held: bool = False) -> float | None:
+        """Price of a specific month minus the continuous-future price.
+
+        Args:
+            held: True = the month currently held (for trailing an open position);
+                  False = the month new entries would trade.
+
+        Returns:
+            0.0 when IBKR's continuous contract already points at that month
+            (no quotes needed). None when the months differ and a quote is
+            missing (caller must not act on unconverted levels).
+        """
+        trade_c = await self._qualify_contract(symbol)
+        if held:
+            hc = next((p.contract for p in self._ib.positions()
+                       if p.contract.symbol == symbol and p.position), None)
+            if hc is not None:
+                trade_c = Future(conId=hc.conId, exchange=EXCHANGES[symbol])
+                await self._ib.qualifyContractsAsync(trade_c)
+        cf = continuous(symbol)
+        await self._ib.qualifyContractsAsync(cf)
+        if cf.conId == trade_c.conId:
+            return 0.0
+        tks = await self._ib.reqTickersAsync(trade_c, Future(conId=cf.conId, exchange=EXCHANGES[symbol]))
+        pxs = [tk.marketPrice() for tk in tks]
+        if len(pxs) != 2 or any(p is None or p != p or p <= 0 for p in pxs):
+            log.warning("basis(%s): months differ and a quote is missing", symbol)
+            return None
+        return float(pxs[0] - pxs[1])
+
+    async def history_1h(self, symbol: str, duration: str = "1 Y") -> pd.DataFrame:
+        """1-hour bars incl. overnight (useRTH=False), UTC index of bar starts.
+
+        Example:
+            df = await broker.history_1h("MGC", "1 Y")
+        """
+        contract = continuous(symbol)
+        await self._ib.qualifyContractsAsync(contract)
+        # CONTFUT history spans rolls; endDateTime must be "" for continuous futures.
+        raw = await self._ib.reqHistoricalDataAsync(
+            contract, endDateTime="", durationStr=duration, barSizeSetting="1 hour",
+            whatToShow="TRADES", useRTH=False, formatDate=2,
+        )
+        if not raw:
+            return pd.DataFrame(columns=["open", "high", "low", "close", "volume"])
+        df = util.df(raw)[["date", "open", "high", "low", "close", "volume"]]
+        df = df.set_index(pd.to_datetime(df["date"], utc=True)).drop(columns="date")
+        return df.sort_index()
+
     async def cancel_all(self) -> None:
-        """Cancel all open orders — emergency use."""
+        """Cancel ALL open orders account-wide (reqGlobalCancel) — emergency use only.
+
+        This also cancels other processes' protective stops. Prefer
+        cancel_symbol_orders() / close_position() in strategy flows.
+        """
         self._ib.reqGlobalCancel()
         log.warning("Cancelled all open orders (reqGlobalCancel).")
 
     # ── internals ─────────────────────────────────────────────────────────────
 
     async def _qualify_contract(self, symbol: str):
-        # CONTRACT ROLL: before qualifying, check whether the front-month contract
-        # is within the roll window (default: 5 days before expiry).
-        # Use bot.utils.contract_roll.should_roll(contract_month) and advance to
-        # next_contract_month() if True.  The contract_month must be tracked in
-        # config or derived from IBKR's returned contract details.
-        # See bot/utils/contract_roll.py for the full utility.
-        if symbol == "MNG":
-            c = Future(symbol="MNG", exchange="NYMEX", currency="USD")
-        else:
+        """Tradeable outright month per bot.execution.contracts roll rules.
+
+        Cached for CONTRACT_TTL so a long-running process picks up the next
+        month after a roll date without a restart.
+        """
+        if symbol not in EXCHANGES:
             raise ValueError(f"No contract mapping for: {symbol}")
-        await self._ib.qualifyContractsAsync(c)
+        cached = self._contracts.get(symbol)
+        now = time.monotonic()
+        if cached and now - cached[1] < CONTRACT_TTL:
+            return cached[0]
+        c = await resolve_tradeable(self._ib, symbol)
+        log.info("%s resolved to %s (conId=%s)", symbol, c.localSymbol, c.conId)
+        self._contracts[symbol] = (c, now)
         return c

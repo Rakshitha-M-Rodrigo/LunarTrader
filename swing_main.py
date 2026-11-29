@@ -1,0 +1,118 @@
+"""
+LunarTrader — 4H swing entry point (TrendlineBreak4H on MGC by default).
+
+Paper trading mode (default): IB Gateway on port 4002. Separate process from
+main.py (ORB on MNG); uses client id ibkr_client_id + 10 to avoid collisions.
+
+Runs one decision tick shortly after every 4H CME session bucket closes
+(22:00, 02:00, 06:00, 10:00, 14:00 ET; the 17:00 close is handled at the 18:00
+reopen) and once at startup. Ticks while the market is closed do nothing.
+
+Usage:
+    python swing_main.py                 # MGC
+    python swing_main.py --symbol 1OZ    # 1-ounce gold (small accounts)
+    python swing_main.py --symbol MGC --once
+"""
+
+import argparse
+import asyncio
+import logging
+from datetime import datetime, timedelta
+from pathlib import Path
+from zoneinfo import ZoneInfo
+
+import pandas as pd
+
+from bot.config.loader import load_config
+from bot.execution.ibkr_broker import IBKRBroker
+from bot.portfolio.tracker import PortfolioTracker
+from bot.risk.engine import CONTRACTS, RiskEngine
+from bot.runners.swing_4h import Swing4HController
+from bot.strategies.trendline_break_4h import TrendlineBreak4H
+from bot.utils.logger import setup_logging
+
+from main import _build_dispatcher
+
+ET = ZoneInfo("America/New_York")
+
+# Symbols with a recorded backtest + live-path replay (domain rule: no live
+# strategy without a backtest). MNG has no 4H history on disk yet: run
+# `python scripts/backtest_ibkr_swing.py --symbol MNG` once IB Gateway is up.
+VALIDATED_SYMBOLS = {"MGC", "1OZ"}
+# Median initial risk per contract in the 2025-26 OOS backtest (USD).
+MEDIAN_RISK_USD = {"MGC": 402.0, "1OZ": 101.0}
+# The 14:00-17:00 bar is acted on at the 18:00 reopen (17:00-18:00 is the Globex halt).
+BOUNDARY_HOURS = (22, 2, 6, 10, 14, 18)
+DELAY = timedelta(minutes=2)   # let IBKR finalise the last 1h bar
+
+
+def next_run(now_et: datetime) -> datetime:
+    """Next bucket close + DELAY strictly after `now_et` (tz-aware ET).
+
+    Example:
+        next_run(datetime(2026, 12, 1, 10, 5, tzinfo=ET))  # -> 14:02 ET
+    """
+    day = now_et.replace(hour=0, minute=0, second=0, microsecond=0)
+    cands = [day + timedelta(days=d, hours=h) + DELAY for d in (0, 1) for h in BOUNDARY_HOURS]
+    return min(c for c in cands if c > now_et)
+
+
+async def run(symbol: str, once: bool) -> None:
+    config = load_config()
+    log = logging.getLogger("swing_main")
+    log.info("Swing runner starting — %s — environment %s", symbol, config.environment)
+
+    dispatcher = _build_dispatcher(config)
+    risk = RiskEngine(
+        max_risk_per_trade_pct=config.max_risk_per_trade_pct,
+        daily_loss_limit_pct=config.daily_loss_limit_pct,
+        max_open_positions=config.max_open_positions,
+        max_contracts_per_symbol=config.max_contracts_per_symbol,
+    )
+    strategy = TrendlineBreak4H(symbol, {"tick_size": CONTRACTS[symbol].tick_size})
+    broker = IBKRBroker(host=config.ibkr_host, port=config.ibkr_port,
+                        client_id=config.ibkr_client_id + 10)
+    await broker.connect()
+    equity = await broker.account_equity()
+    budget = equity * config.max_risk_per_trade_pct
+    med = MEDIAN_RISK_USD.get(symbol)
+    if med and budget < med:
+        log.warning("Risk budget $%.0f < median %s stop $%.0f: many signals will size to 0. "
+                    "Consider 1OZ (1/10 of MGC).", budget, symbol, med)
+    await dispatcher.on_session_start(f"{config.environment} — swing {symbol}")
+    ctl = Swing4HController(strategy, risk, broker, dispatcher, PortfolioTracker(),
+                            Path(f"logs/swing_4h_{symbol}.json"))
+    try:
+        while True:
+            try:
+                if not broker.is_connected():
+                    log.warning("IBKR disconnected — reconnecting")
+                    await broker.connect()
+                status = await ctl.tick(pd.Timestamp.now(tz="UTC"))
+                log.info("tick %s: %s", symbol, status)
+            except Exception as exc:  # keep running; stops live at the broker
+                log.exception("tick failed")
+                await dispatcher.on_error(f"swing {symbol} tick failed: {exc}")
+            if once:
+                break
+            wake = next_run(datetime.now(ET))
+            log.info("next tick at %s", wake.isoformat())
+            await asyncio.sleep(max(1.0, (wake - datetime.now(ET)).total_seconds()))
+    finally:
+        await broker.disconnect()
+
+
+def main() -> None:
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--symbol", default="MGC", choices=sorted(CONTRACTS))
+    ap.add_argument("--once", action="store_true", help="run a single tick and exit")
+    args = ap.parse_args()
+    if args.symbol not in VALIDATED_SYMBOLS:
+        raise SystemExit(f"{args.symbol} has no 4H backtest yet; refusing to trade it "
+                         f"(validated: {sorted(VALIDATED_SYMBOLS)}).")
+    setup_logging(load_config().log_level)
+    asyncio.run(run(args.symbol, args.once))
+
+
+if __name__ == "__main__":
+    main()

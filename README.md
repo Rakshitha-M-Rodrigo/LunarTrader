@@ -257,6 +257,23 @@ All configuration is via `.env`. Copy `.env.example` to `.env` and edit the valu
 
 5. **EOD summary**: At 4:00 PM NY time, the dispatcher sends a full session summary to Telegram and Discord (if configured), then resets the strategy and portfolio tracker for the next session.
 
+### 4H swing runner (TrendlineBreak4H on MGC)
+
+Separate process from `main.py`. It uses `ibkr_client_id + 10` and runs one tick 2 minutes after each 4H CME bucket closes (22:00, 02:00, 06:00, 10:00, 14:00 ET). The 17:00 close is handled at the 18:02 reopen, because Globex is halted 17:00–18:00 and over the weekend. If an entry fill isn't confirmed, it is kept as *pending* and adopted (or cancelled) on the next tick. A dropped IBKR connection is never read as a closed position.
+
+```bash
+python swing_main.py --once     # single tick: check contract resolution + history length
+python swing_main.py            # run continuously
+```
+
+- Entry is a market bracket (stop + 10R target, both GTC). The stop is moved at the broker after each 4H close (3×ATR chandelier).
+- State is kept in `logs/swing_4h_MGC.json`. Do not delete it while a position is open: it is how a restart resumes trailing.
+- If IBKR shows an MGC position the runner did not open, it alerts and leaves it alone.
+- `--symbol 1OZ` (1-ounce gold, 1/10 of MGC) suits smaller accounts. At 1% risk, MGC needs roughly $40k equity for its median stop.
+- Contract rolls are automatic. Metals hold only G/J/M/Q/V/Z and roll 7 days before the delivery month (ahead of first notice). MNG rolls 5 days before last trade. On a roll the runner flattens the old month, then re-enters the next month through `RiskEngine.approve()` with stop and target shifted by the spread between the months.
+- MNG is refused by `swing_main.py` until it has a backtest. With IB Gateway up, run `python scripts/backtest_ibkr_swing.py --symbol MNG`.
+- Research and parity evidence: `scripts/research_run.py`, `scripts/research_robust.py`, `scripts/replay_swing_4h.py`.
+
 ---
 
 ## Running Tests

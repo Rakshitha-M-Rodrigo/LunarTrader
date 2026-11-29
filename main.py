@@ -92,12 +92,20 @@ async def run(config) -> None:
             open_pos = next((p for p in tracker.open_positions() if p.symbol == symbol), None)
             close_signal = strategy.on_position_update(open_pos)
             if close_signal and close_signal.side == Side.FLAT:
-                exit_price = float(bars.iloc[-1]["close"])
+                # Flatten at the broker (cancels only this symbol's bracket legs, then
+                # sends a market order). Previously this only cancelled orders account-wide,
+                # leaving the position open with no stop.
+                exit_price = await broker.close_position(symbol)
+                if exit_price is None:
+                    if await broker.position_qty(symbol) != 0:
+                        await dispatcher.on_error(
+                            f"{symbol}: exit fill not confirmed — position may still be open")
+                        return
+                    exit_price = await broker.last_fill_price(symbol) or float(bars.iloc[-1]["close"])
                 trade = tracker.on_close(symbol, exit_price)
                 if trade:
                     risk.record_pnl(trade.realized_pnl)
                     await dispatcher.on_close(trade)
-                await broker.cancel_all()
                 strategy.reset()
                 _eod_sent = False
             return
